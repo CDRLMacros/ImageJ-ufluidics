@@ -1,0 +1,237 @@
+/* This macro is to quantify the coverage of platelets in a microfluidic channel as 
+ * a value and a percentage coverage and output a video showing the area thresholded
+ * as platelets. This has been tested with time-stacks obtained using the 10X obj and 
+ * captured using phase contrast imaging on the Olympus IX83. It is designed to run  
+ * on a single channel phase image time-stack of 2000 x 800 pxls. This will return
+ * ROIs as either transient or persistant depending if the ROI is present in the next
+ * image.
+ * 
+ * Author: Edward Sayers
+ * Date: 21-Oct-2025
+ * Version: 04
+ */
+ 
+//Get timestack title, set colour to gray
+title = getTitle();
+selectImage(title + "");
+run("Grays");
+getDimensions(imgW, imgH, imgCh, imgSl, imgFr);
+
+//Get info from user
+Dialog.create("Time & ROI Settings");
+	Dialog.addMessage(
+    "Enter the time interval between frames.\n" +
+    "Select the display format for the video timestamp.\n" +
+    "Default ROI is 2000×500. You may change it, but proceed with caution."
+	);
+	Dialog.addNumber("Time (s)", 10);
+	timeDisplay = newArray("hh:mm","mm:ss");
+	Dialog.addRadioButtonGroup("Display format:", timeDisplay, 1, 2, "mm:ss");
+	Dialog.addNumber("ROI Width (max = " + imgW + "):", 2000);
+	Dialog.addNumber("ROI Height (max = " + imgH + "):", 500);
+	Dialog.show();
+timeIntSec = Dialog.getNumber();
+timeFormat = Dialog.getRadioButton();
+if (timeFormat == "hh:mm") timePeriod = timeIntSec/60;
+else timePeriod = timeIntSec;
+roiWidth = Dialog.getNumber();
+roiHeight = Dialog.getNumber();
+
+if (roiWidth > imgW) roiWidth = imgW;
+if (roiHeight > imgH) roiHeight = imgH;
+
+//Define ROI, allow user to reposition in the y axis to capture relevant area
+makeRectangle(0, 124, roiWidth, roiHeight);
+setTool("rectangle");
+waitForUser("Please reposition the ROI as needed, then click OK to continue.");
+getSelectionBounds(roiX, roiY, roiW, roiH);
+if (roiY < 0) roiY = 0;
+if (roiY + roiH > imgH) roiY = imgH - roiH;
+if (roiX < 0) x = 0;
+if (roiX + roiW > imgW) roiX = imgW - roiW;
+makeRectangle(roiX, roiY, roiW, roiH);
+
+//Define variables for channel names
+pltMask = "pltMask";
+channelImage = "channelImage";
+outlineMask = "outlineMask";
+channelComposite = "channelComposite";
+
+//Create images for processing
+selectImage(title);
+run("Duplicate...", "title=" + pltMask + " duplicate");
+
+//Tidy image
+selectImage(pltMask);
+run("Median...", "radius=2 stack");
+run("Subtract Background...", "rolling=4 light stack");
+run("Duplicate...", "title=" + channelImage + " duplicate");
+
+//Set threshold on whole stack and convert to mask
+selectImage(pltMask);
+setAutoThreshold("RenyiEntropy no-reset stack");
+setOption("BlackBackground", true);
+run("Convert to Mask", "method=RenyiEntropy background=Light black");
+
+selectImage(pltMask);
+setAutoThreshold("Default dark");
+run("Set Measurements...", "area integrated stack display redirect=None decimal=5");
+run("Analyze Particles...", "size=5-Infinity display clear add stack");
+
+// Get number of rows in Results table
+nRes = nResults;
+area = newArray(nRes);
+slice = newArray(nRes);
+
+// Read results table
+for (i=0; i<nRes; i++) {
+	area[i] = getResult('Area', i);
+	slice[i] = getResult('Slice', i);
+}
+run("Clear Results");
+//fr = 240;
+setForegroundColor(255, 255, 255);
+setBackgroundColor(0, 0, 0);
+newImage("HyperStack", "8-bit grayscale-mode", roiW, roiH, 1, 1, imgFr);
+selectWindow("ROI Manager");
+run("Select None");
+run("Select All");
+roiManager("Fill");
+run("Divide...", "value=255 stack");
+
+// Generate string from 2 to last frame followed by las frame - 1
+outStr = "";
+for (i = 2; i <= imgFr; i++) {
+    outStr = outStr + i;
+    if (i < imgFr) outStr += ",";
+}
+outStr += "," + (imgFr-1);
+
+// Reorder hyperstack
+selectWindow("HyperStack");
+run("Make Subset...", "slices=" + outStr);
+rename("shift1");
+selectWindow("HyperStack"); close();
+
+nROI = roiManager("count");
+
+// Measure the int density for each ROI
+selectWindow("shift1");
+roiManager("measure");
+
+roiThresh = 0.25; // 1/4 of image must overlap to be considered stable
+prop = newArray(nResults);
+for (i = 0; i < nResults; i++) {
+	prop[i] = false;
+	roiDiff = getResult("IntDen", i) / getResult("Area", i);
+	if(roiDiff > roiThresh) {
+			prop[i] = 1;
+		} else {
+			prop[i] = 0;
+		}
+}
+selectWindow("shift1"); close();
+run("Clear Results");
+
+// Create new results table
+for (i=0; i<nROI; i++) {
+	setResult("Area", i, area[i]);
+	setResult("Slice", i, slice[i]);
+	setResult("Permanent", i, prop[i]);
+	roiManager("Select", i);
+	RoiManager.setGroup(prop[i] + 1); // permanent in group 2, transient group 1
+}
+updateResults();	
+
+//create new image outlining permanent platelets red, transient in green with bright outline
+newImage("PermIn", "8-bit grayscale-mode", roiW, roiH, 1, 1, imgFr);
+RoiManager.selectGroup(2);
+roiManager("fill");
+run("Duplicate...", "title=Perm" + " duplicate");
+run("Dilate", "stack");
+selectImage("PermIn");
+run("Subtract...", "value=125 stack");
+imageCalculator("Subtract stack", "Perm", "PermIn");
+selectImage("PermIn"); close();
+
+newImage("TransIn", "8-bit grayscale-mode", roiW, roiH, 1, 1, imgFr);
+RoiManager.selectGroup(1);
+roiManager("fill");
+run("Duplicate...", "title=Trans" + " duplicate");
+run("Dilate", "stack");
+selectImage("TransIn");
+run("Subtract...", "value=125 stack");
+imageCalculator("Subtract stack", "Trans", "TransIn");
+selectImage("TransIn"); close();
+
+selectImage(pltMask); close();
+selectImage(channelImage);
+run("Subtract...", "value=30000 stack");
+setMinAndMax(30000, 36000);
+setOption("ScaleConversions", true);
+run("8-bit"); //mask is 8-bit so image needs to be 8-bit
+run("Merge Channels...", "c1=Perm" + " c2=Trans" + " c4=" + channelImage + " create");
+rename("Composite-" + title);
+
+//Enhance brightness of PH image
+Stack.setChannel(2);
+Stack.getDimensions(dis, dis, dis, dis, frames);
+Stack.setFrame(frames);
+run("Enhance Contrast", "saturated=0.35");
+getMinAndMax(min, max);
+min = min/2;
+setMinAndMax(min, max);
+
+//Add clock and arow showing direction of flow
+//roiW = 2000;
+//roiH = 500;
+flowTxtX = roiW - 210;
+flowTxtY = roiH - 8;
+arrowStart = roiW - 123;
+arrowEnd = roiW - 28;
+arrowY = roiH - 16;
+
+setForegroundColor(0, 0, 0);
+setColor("black");
+setFont("SansSerif", 36);
+Overlay.drawString("Flow", flowTxtX, flowTxtY, 0.0);
+makeArrow(arrowStart, arrowY, arrowEnd, arrowY);
+Roi.setStrokeWidth(4);
+Roi.setStrokeColor("black");
+Overlay.addSelection();
+run("Select None");
+
+//timePeriod = 15;
+run("Time Stamper", "starting=" + timePeriod + " interval=" + timePeriod + " x=-40 y=45 font=36 '00 decimal=0 anti-aliased or=sec");
+
+//Select location and save movie and results table
+// Ask user to select a folder
+// File.setCurrentDirectory("E:/Data/");
+dir = getDirectory("Choose a base folder for saving results:");
+
+// Create a 'results' folder
+resultsFolder = dir + "Results/";
+File.makeDirectory(resultsFolder);
+
+// Save the results table before manipulating ROIs that could impact results table
+saveAs("Results", resultsFolder + "Results.csv");
+run("Clear Results"); //Future manipulation of ROI may output to results table
+
+// Create a 'movie' folder inside 'results'
+movieFolder = resultsFolder + "movie/";
+File.makeDirectory(movieFolder);
+
+// Save XYT composite image
+selectWindow("Composite-" + title);
+saveAs("Tiff", movieFolder + "Composite-" + title + ".tiff");
+
+// Save a compressed movie (AVI)
+selectWindow("Composite-" + title + ".tiff");
+run("Select None");
+run("Flatten");
+run("Scale...", "x=0.4 y=0.4 z=1 interpolation=Bilinear");
+run("AVI... ", "compression=JPEG frame=10 save=[" + movieFolder + "movie.avi]");
+
+selectImage(title); close();
+
+//end
